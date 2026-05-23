@@ -1,0 +1,1 @@
+"""GlyphGuard desktop chat prototype."""
