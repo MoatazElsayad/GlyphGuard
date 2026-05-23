@@ -1,7 +1,27 @@
 {
-  "\ud83d\ude00\ud83d\udd25\ud83d\ude00": "show_popup",
-  "\ud83d\udcac\ud83d\udcac\ud83d\udcac": "append_system_message",
-  "\ud83d\udfe6\u2b1b\ud83d\udfe6": "change_theme",
-  "\ud83c\udf19\ud83c\udf19\ud83c\udf19": "clear_chat",
-  "\u274c\u274c\u274c": "close_app"
+  "\ud83d\ude00\ud83d\udd25\ud83d\ude00": {
+    "action": "show_popup",
+    "permission_required": true,
+    "description": "Show a visible local popup."
+  },
+  "\ud83d\udcac\ud83d\udcac\ud83d\udcac": {
+    "action": "append_system_message",
+    "permission_required": true,
+    "description": "Append a visible system message to the current local chat."
+  },
+  "\ud83d\udfe6\u2b1b\ud83d\udfe6": {
+    "action": "change_theme",
+    "permission_required": true,
+    "description": "Toggle the local UI theme."
+  },
+  "\ud83c\udf19\ud83c\udf19\ud83c\udf19": {
+    "action": "clear_chat",
+    "permission_required": true,
+    "description": "Clear the current local chat view."
+  },
+  "\u274c\u274c\u274c": {
+    "action": "close_app",
+    "permission_required": true,
+    "description": "Close the local application window."
+  }
 }

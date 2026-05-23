@@ -4,7 +4,6 @@ import logging
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
-from tkinter.scrolledtext import ScrolledText
 
 from glyphguard.actions.clear_chat import ClearChatAction
 from glyphguard.actions.close_app import CloseAppAction
@@ -12,20 +11,26 @@ from glyphguard.actions.popup import ShowPopupAction
 from glyphguard.actions.system_message import AppendSystemMessageAction
 from glyphguard.actions.theme import ChangeThemeAction
 from glyphguard.core.analyzer import AnalyzerReport, UnicodeAnalyzer
-from glyphguard.core.command_parser import CommandParser
+from glyphguard.core.audit import AuditLogger
+from glyphguard.core.command_parser import CommandDefinition, CommandParser
 from glyphguard.core.dispatcher import Dispatcher
 from glyphguard.core.message import Message
+from glyphguard.core.permissions import PermissionDecision, PermissionValidator
+from glyphguard.gui.composer import Composer
+from glyphguard.gui.inspector import Inspector
+from glyphguard.gui.sidebar import Sidebar
+from glyphguard.gui.theme import get_theme, make_fonts, style_ttk
+from glyphguard.gui.transcript import Transcript
 
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-COMMAND_REFERENCE = (
-    ("\U0001f600\U0001f525\U0001f600", "show popup"),
-    ("\U0001f4ac\U0001f4ac\U0001f4ac", "system message"),
-    ("\U0001f7e6\u2b1b\U0001f7e6", "toggle theme"),
-    ("\U0001f319\U0001f319\U0001f319", "clear chat"),
-    ("\u274c\u274c\u274c", "close app"),
-)
+
+CONVERSATIONS = [
+    {"id": "general", "name": "General", "subtitle": "Local Unicode-safe chat"},
+    {"id": "unicode-lab", "name": "Unicode Lab", "subtitle": "Inspect invisible and unusual text"},
+    {"id": "command-tests", "name": "Command Tests", "subtitle": "Try approved local emoji commands"},
+]
 
 
 class AppWindow:
@@ -38,11 +43,13 @@ class AppWindow:
 
         self.root = tk.Tk()
         self.root.title("GlyphGuard")
-        self.root.geometry("1040x680")
-        self.root.minsize(820, 520)
+        self.root.geometry("1100x720")
+        self.root.minsize(900, 600)
 
         self.analyzer = UnicodeAnalyzer()
         self.parser = CommandParser.from_json(PROJECT_ROOT / "config" / "commands.json")
+        self.permission_validator = PermissionValidator()
+        self.audit_logger = AuditLogger(PROJECT_ROOT / "logs" / "audit.jsonl")
         self.dispatcher = Dispatcher(
             {
                 "show_popup": ShowPopupAction(),
@@ -52,219 +59,343 @@ class AppWindow:
                 "close_app": CloseAppAction(),
             }
         )
-        self.history: list[Message] = []
+
         self.theme_name = "light"
+        self.selected_conversation_id = "general"
+        self.messages_by_conversation: dict[str, list[Message]] = {
+            conversation["id"]: [] for conversation in CONVERSATIONS
+        }
+        self.history: list[Message] = []
+        self.selected_message: Message | None = None
 
         self._build_widgets()
         self._apply_theme()
-        self.append_system_message("GlyphGuard ready.")
+        self.append_system_message("GlyphGuard ready. This is a local-only chat workspace.")
 
     def run(self) -> None:
         self.root.mainloop()
 
     def _build_widgets(self) -> None:
-        self.root.columnconfigure(0, weight=3)
-        self.root.columnconfigure(1, weight=2)
+        self.root.columnconfigure(0, minsize=220, weight=0)
+        self.root.columnconfigure(1, weight=1)
+        self.root.columnconfigure(2, minsize=320, weight=0)
         self.root.rowconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=0)
 
-        self.chat_display = ScrolledText(self.root, wrap=tk.WORD, state=tk.DISABLED, height=18)
-        self.chat_display.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=(12, 6))
+        self.sidebar = Sidebar(self.root, CONVERSATIONS, self.select_conversation)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
 
-        right_panel = tk.Frame(self.root)
-        right_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 12), pady=(12, 6))
-        right_panel.rowconfigure(2, weight=3)
-        right_panel.rowconfigure(4, weight=2)
-        right_panel.columnconfigure(0, weight=1)
+        self.chat_panel = tk.Frame(self.root)
+        self.chat_panel.grid(row=0, column=1, sticky="nsew")
+        self.chat_panel.columnconfigure(0, weight=1)
+        self.chat_panel.rowconfigure(1, weight=1)
 
-        self.command_reference = tk.LabelFrame(right_panel, text="Approved Commands", padx=8, pady=6)
-        self.command_reference.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        self.command_reference.columnconfigure(0, weight=1)
-        self.command_reference_labels: list[tk.Label] = []
-        for row_index, (sequence, action_name) in enumerate(COMMAND_REFERENCE):
-            label = tk.Label(
-                self.command_reference,
-                text=f"{sequence} -> {action_name}",
-                anchor="w",
-            )
-            label.grid(row=row_index, column=0, sticky="ew")
-            self.command_reference_labels.append(label)
+        self.header = tk.Frame(self.chat_panel)
+        self.header.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 8))
+        self.header.columnconfigure(0, weight=1)
 
-        analyzer_header = tk.Frame(right_panel)
-        analyzer_header.grid(row=1, column=0, sticky="ew")
-        analyzer_header.columnconfigure(0, weight=1)
-        tk.Label(analyzer_header, text="Analyzer").grid(row=0, column=0, sticky="w")
-        self.reset_button = tk.Button(analyzer_header, text="Reset View", command=self.reset_view)
-        self.reset_button.grid(row=0, column=1, sticky="e")
+        self.conversation_title = tk.Label(self.header, anchor="w", font=("Segoe UI", 15, "bold"))
+        self.conversation_title.grid(row=0, column=0, sticky="ew")
+        self.conversation_subtitle = tk.Label(self.header, anchor="w", font=("Segoe UI", 9))
+        self.conversation_subtitle.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        self.theme_button = tk.Button(self.header, text="Dark", command=self.toggle_theme)
+        self.theme_button.grid(row=0, column=1, rowspan=2, sticky="e")
 
-        self.debug_display = ScrolledText(right_panel, wrap=tk.WORD, state=tk.DISABLED, height=16)
-        self.debug_display.grid(row=2, column=0, sticky="nsew", pady=(4, 10))
+        self.transcript = Transcript(self.chat_panel, self.select_message)
+        self.transcript.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
 
-        tk.Label(right_panel, text="Command Log").grid(row=3, column=0, sticky="w")
-        self.command_log = ScrolledText(right_panel, wrap=tk.WORD, state=tk.DISABLED, height=8)
-        self.command_log.grid(row=4, column=0, sticky="nsew", pady=(4, 0))
+        self.composer = Composer(self.chat_panel, self.send_message)
+        self.composer.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 16))
+        self.message_input = self.composer.input
+        self.send_button = self.composer.send_button
 
-        input_bar = tk.Frame(self.root)
-        input_bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 12))
-        input_bar.columnconfigure(0, weight=1)
+        self.inspector = Inspector(self.root, self.analyzer)
+        self.inspector.grid(row=0, column=2, sticky="nsew")
 
-        self.message_input = tk.Entry(input_bar)
-        self.message_input.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.message_input.bind("<Return>", self._send_from_event)
+        self._refresh_header()
 
-        self.send_button = tk.Button(input_bar, text="Send", command=self.send_message)
-        self.send_button.grid(row=0, column=1)
+    def select_conversation(self, conversation_id: str) -> None:
+        self.selected_conversation_id = conversation_id
+        self.sidebar.selected_id = conversation_id
+        self._refresh_header()
+        self._render_current_conversation()
+        self.inspector.clear()
 
-    def _send_from_event(self, _event: tk.Event) -> str:
-        self.send_message()
-        return "break"
+    def select_message(self, message: Message) -> None:
+        self.selected_message = message
+        self.inspector.show_message(message)
 
-    def send_message(self) -> None:
-        raw_text = self.message_input.get()
-        if not raw_text:
+    def send_message(self, raw_text: str | None = None) -> None:
+        if raw_text is None:
+            raw_text = self.composer.get_text()
+            self.composer.clear()
+
+        if not raw_text.strip():
             return
 
-        self.message_input.delete(0, tk.END)
         report = self.analyzer.analyze(raw_text)
-        command_name = self.parser.match(report)
-
+        command_definition = self.parser.match_definition(report)
+        command_name = command_definition.action if command_definition else None
         message = Message.from_raw(
             sender="You",
             raw_text=raw_text,
+            conversation_id=self.selected_conversation_id,
+            kind="user",
             normalized_text=report.normalized_text,
             detected_emojis=report.detected_emojis,
             suspicious_characters=[issue.display() for issue in report.suspicious_characters],
             triggered_command=command_name,
+            risk_level=report.risk_level,
+            threat_categories=report.threat_categories,
         )
-        self.history.append(message)
-        self._append_chat_line("You", raw_text)
-        self._render_debug(report, command_name)
+
+        self._store_message(message)
+        self.transcript.add_message(message)
+        self.transcript.select_message(message)
+        self.inspector.show_message(message, report)
+        self._log_message_analysis(message, report, command_definition)
+
+        if command_definition is not None:
+            decision = self.request_permission(command_definition, report)
+            self._log_permission_decision(message, command_definition, decision)
+            if not decision.approved:
+                denial_message = f"Command denied: {command_definition.action}"
+                self._append_command_log(command_definition.action, denial_message, False)
+                self.append_system_message(denial_message)
+                return
 
         result = self.dispatcher.dispatch(command_name, self)
         if result is not None:
             LOGGER.info("Command result: %s", result.message)
             self._append_command_log(command_name or "<none>", result.message, result.success)
-
-    def _append_chat_line(self, sender: str, text: str) -> None:
-        self.chat_display.configure(state=tk.NORMAL)
-        self.chat_display.insert(tk.END, f"{sender}: {text}\n")
-        self.chat_display.see(tk.END)
-        self.chat_display.configure(state=tk.DISABLED)
-
-    def _append_command_log(self, command_name: str, message: str, success: bool) -> None:
-        status = "OK" if success else "IGNORED"
-        self.command_log.configure(state=tk.NORMAL)
-        self.command_log.insert(tk.END, f"[{status}] {command_name}: {message}\n")
-        self.command_log.see(tk.END)
-        self.command_log.configure(state=tk.DISABLED)
-
-    def _render_debug(self, report: AnalyzerReport, command_name: str | None) -> None:
-        suspicious = (
-            "\n".join(f"- {issue.display()}" for issue in report.suspicious_characters)
-            if report.suspicious_characters
-            else "None"
-        )
-        code_points = "\n".join(f"- {point.display()}" for point in report.code_points) or "None"
-        debug_text = (
-            "Message\n"
-            f"Raw: {report.raw_text}\n"
-            f"Normalized: {report.normalized_text}\n\n"
-            "Command\n"
-            f"Emoji sequence: {report.emoji_sequence or 'None'}\n"
-            f"Matched command: {command_name or 'None'}\n\n"
-            "Suspicious Characters\n"
-            f"{suspicious}\n\n"
-            "Code Points\n"
-            f"{code_points}\n"
-        )
-
-        self.debug_display.configure(state=tk.NORMAL)
-        self.debug_display.delete("1.0", tk.END)
-        self.debug_display.insert(tk.END, debug_text)
-        self.debug_display.configure(state=tk.DISABLED)
+            self.audit_logger.log(
+                "action_result",
+                {
+                    "message_id": message.message_id,
+                    "conversation_id": message.conversation_id,
+                    "action": command_name,
+                    "success": result.success,
+                    "result": result.message,
+                },
+            )
+            if command_name == "show_popup":
+                self.append_system_message(result.message)
 
     def append_system_message(self, message: str) -> None:
-        self._append_chat_line("System", message)
-
-    def reset_view(self) -> None:
-        self.debug_display.configure(state=tk.NORMAL)
-        self.debug_display.delete("1.0", tk.END)
-        self.debug_display.configure(state=tk.DISABLED)
-
-        self.command_log.configure(state=tk.NORMAL)
-        self.command_log.delete("1.0", tk.END)
-        self.command_log.configure(state=tk.DISABLED)
+        system_message = Message.system(
+            message,
+            conversation_id=self.selected_conversation_id,
+        )
+        self._store_message(system_message)
+        self.transcript.add_message(system_message)
+        self.transcript.select_message(system_message)
+        self.inspector.show_message(system_message)
 
     def show_popup(self, title: str, message: str) -> None:
         messagebox.showinfo(title, message, parent=self.root)
 
+    def request_permission(
+        self,
+        command: CommandDefinition,
+        report: AnalyzerReport,
+    ) -> PermissionDecision:
+        preapproved = self.permission_validator.preapproved(command)
+        if preapproved is not None:
+            return preapproved
+
+        dialog = PermissionDialog(self.root, command, report)
+        decision = dialog.show()
+        if decision.mode == "always_allow" and decision.approved:
+            return self.permission_validator.remember_allowed(command)
+        return decision
+
     def toggle_theme(self) -> str:
         self.theme_name = "dark" if self.theme_name == "light" else "light"
         self._apply_theme()
+        self._render_current_conversation()
         self.append_system_message(f"Theme changed to {self.theme_name}.")
         return self.theme_name
 
     def clear_chat(self) -> None:
-        self.chat_display.configure(state=tk.NORMAL)
-        self.chat_display.delete("1.0", tk.END)
-        self.chat_display.configure(state=tk.DISABLED)
+        self.messages_by_conversation[self.selected_conversation_id] = []
+        self.history = [
+            message
+            for message in self.history
+            if message.conversation_id != self.selected_conversation_id
+        ]
+        self.selected_message = None
+        self.transcript.clear()
+        self.inspector.clear()
 
     def close_app(self) -> None:
         self.root.after(250, self.root.destroy)
 
+    def reset_view(self) -> None:
+        self.inspector.clear()
+
+    def _store_message(self, message: Message) -> None:
+        self.messages_by_conversation.setdefault(message.conversation_id, []).append(message)
+        self.history.append(message)
+
+    def _append_command_log(self, command_name: str, message: str, success: bool) -> None:
+        self.inspector.add_command_log(command_name, message, success)
+
+    def _log_message_analysis(
+        self,
+        message: Message,
+        report: AnalyzerReport,
+        command: CommandDefinition | None,
+    ) -> None:
+        self.audit_logger.log(
+            "message_analyzed",
+            {
+                "message_id": message.message_id,
+                "conversation_id": message.conversation_id,
+                "source": "local",
+                "emoji_sequence": report.emoji_sequence,
+                "risk_level": report.risk_level,
+                "threat_categories": report.threat_categories,
+                "suspicious_characters": [issue.display() for issue in report.suspicious_characters],
+                "matched_action": command.action if command else None,
+                "permission_required": command.permission_required if command else False,
+            },
+        )
+
+    def _log_permission_decision(
+        self,
+        message: Message,
+        command: CommandDefinition,
+        decision: PermissionDecision,
+    ) -> None:
+        self.audit_logger.log(
+            "permission_decision",
+            {
+                "message_id": message.message_id,
+                "conversation_id": message.conversation_id,
+                "source": "local",
+                "emoji_sequence": command.sequence,
+                "action": command.action,
+                "approved": decision.approved,
+                "mode": decision.mode,
+                "reason": decision.reason,
+            },
+        )
+
+    def _render_current_conversation(self) -> None:
+        messages = self.messages_by_conversation.get(self.selected_conversation_id, [])
+        self.transcript.render_messages(messages)
+        if self.selected_message and self.selected_message.conversation_id == self.selected_conversation_id:
+            self.transcript.selected_message_id = self.selected_message.message_id
+
+    def _refresh_header(self) -> None:
+        conversation = self._current_conversation()
+        self.conversation_title.configure(text=conversation["name"])
+        self.conversation_subtitle.configure(text=conversation["subtitle"])
+
+    def _current_conversation(self) -> dict[str, str]:
+        for conversation in CONVERSATIONS:
+            if conversation["id"] == self.selected_conversation_id:
+                return conversation
+        return CONVERSATIONS[0]
+
     def _apply_theme(self) -> None:
-        if self.theme_name == "dark":
-            colors = {
-                "bg": "#16191f",
-                "panel": "#20242d",
-                "fg": "#f3f4f6",
-                "entry": "#111318",
-                "button": "#2f6fed",
-                "button_fg": "#ffffff",
-            }
-        else:
-            colors = {
-                "bg": "#f4f6f8",
-                "panel": "#ffffff",
-                "fg": "#1f2933",
-                "entry": "#ffffff",
-                "button": "#dce6f7",
-                "button_fg": "#172033",
-            }
+        theme = get_theme(self.theme_name)
+        fonts = make_fonts(self.root)
+        theme = {**theme, "fonts": fonts}
+        style_ttk(self.root, theme)
 
-        self.root.configure(bg=colors["bg"])
-
-        widgets = [
-            self.chat_display,
-            self.debug_display,
-            self.command_log,
-            self.message_input,
-        ]
-        for widget in widgets:
-            widget.configure(bg=colors["entry"], fg=colors["fg"], insertbackground=colors["fg"])
-
-        self.send_button.configure(
-            bg=colors["button"],
-            fg=colors["button_fg"],
-            activebackground=colors["button"],
-            activeforeground=colors["button_fg"],
-        )
-        self.reset_button.configure(
-            bg=colors["button"],
-            fg=colors["button_fg"],
-            activebackground=colors["button"],
-            activeforeground=colors["button_fg"],
+        self.root.configure(bg=theme["app_bg"])
+        self.chat_panel.configure(bg=theme["panel_bg"])
+        self.header.configure(bg=theme["panel_bg"])
+        self.conversation_title.configure(bg=theme["panel_bg"], fg=theme["text"], font=fonts["header"])
+        self.conversation_subtitle.configure(bg=theme["panel_bg"], fg=theme["muted_text"], font=fonts["muted"])
+        self.theme_button.configure(
+            text="Light" if self.theme_name == "dark" else "Dark",
+            bg=theme["button_bg"],
+            fg=theme["button_fg"],
+            activebackground=theme["button_bg"],
+            activeforeground=theme["button_fg"],
+            font=fonts["button"],
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
         )
 
-        self._apply_container_theme(self.root, colors)
+        self.sidebar.apply_theme(theme, fonts)
+        self.transcript.apply_theme(theme)
+        self.composer.apply_theme(theme, fonts)
+        self.inspector.apply_theme(theme, fonts)
 
-    def _apply_container_theme(self, widget: tk.Misc, colors: dict[str, str]) -> None:
-        for child in widget.winfo_children():
-            if isinstance(child, tk.LabelFrame):
-                child.configure(bg=colors["bg"], fg=colors["fg"])
-                self._apply_container_theme(child, colors)
-            elif isinstance(child, tk.Frame):
-                child.configure(bg=colors["bg"])
-                self._apply_container_theme(child, colors)
-            elif isinstance(child, tk.Label):
-                child.configure(bg=colors["bg"], fg=colors["fg"])
+
+class PermissionDialog:
+    def __init__(
+        self,
+        parent: tk.Tk,
+        command: CommandDefinition,
+        report: AnalyzerReport,
+    ) -> None:
+        self.parent = parent
+        self.command = command
+        self.report = report
+        self.decision = PermissionDecision(False, "deny", "Permission dialog closed.")
+
+    def show(self) -> PermissionDecision:
+        window = tk.Toplevel(self.parent)
+        window.title("Approve Local Command")
+        window.transient(self.parent)
+        window.grab_set()
+        window.resizable(False, False)
+
+        frame = tk.Frame(window, padx=18, pady=16)
+        frame.grid(row=0, column=0, sticky="nsew")
+        tk.Label(frame, text="Incoming local action request", font=("Segoe UI", 12, "bold")).grid(
+            row=0,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            pady=(0, 10),
+        )
+        details = (
+            f"Action: {self.command.action}\n"
+            f"Sequence: {self.command.sequence}\n"
+            f"Risk: {self.report.risk_level}\n"
+            f"Threats: {', '.join(self.report.threat_categories) or 'none'}\n\n"
+            f"{self.command.description}"
+        )
+        tk.Label(frame, text=details, justify=tk.LEFT, anchor="w").grid(
+            row=1,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(0, 14),
+        )
+
+        def choose(decision: PermissionDecision) -> None:
+            self.decision = decision
+            window.destroy()
+
+        tk.Button(
+            frame,
+            text="Allow Once",
+            command=lambda: choose(PermissionDecision(True, "allow_once", "Approved by local user.")),
+        ).grid(row=2, column=0, padx=(0, 8), sticky="ew")
+        tk.Button(
+            frame,
+            text="Deny",
+            command=lambda: choose(PermissionDecision(False, "deny", "Denied by local user.")),
+        ).grid(row=2, column=1, padx=8, sticky="ew")
+        tk.Button(
+            frame,
+            text="Always Allow",
+            command=lambda: choose(PermissionDecision(True, "always_allow", "Trusted by local user.")),
+        ).grid(row=2, column=2, padx=(8, 0), sticky="ew")
+
+        for column in range(3):
+            frame.columnconfigure(column, weight=1)
+
+        window.protocol("WM_DELETE_WINDOW", lambda: choose(PermissionDecision(False, "deny", "Permission dialog closed.")))
+        window.update_idletasks()
+        x = self.parent.winfo_rootx() + (self.parent.winfo_width() // 2) - (window.winfo_width() // 2)
+        y = self.parent.winfo_rooty() + (self.parent.winfo_height() // 2) - (window.winfo_height() // 2)
+        window.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.parent.wait_window(window)
+        return self.decision

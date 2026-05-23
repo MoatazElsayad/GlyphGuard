@@ -53,6 +53,29 @@ class CommandParserTests(unittest.TestCase):
 
         self.assertEqual(parser.match("\U0001f600\U0001f525\U0001f600"), "show_popup")
 
+    def test_json_config_loads_structured_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "commands.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "\U0001f600\U0001f525\U0001f600": {
+                            "action": "show_popup",
+                            "permission_required": True,
+                            "description": "Show a popup.",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            parser = CommandParser.from_json(config_path)
+
+        definition = parser.match_definition("\U0001f600\U0001f525\U0001f600")
+        self.assertEqual(definition.action, "show_popup")
+        self.assertTrue(definition.permission_required)
+        self.assertEqual(definition.description, "Show a popup.")
+
     def test_bundled_config_loads_default_commands(self) -> None:
         parser = CommandParser.from_json(PROJECT_ROOT / "config" / "commands.json")
 
